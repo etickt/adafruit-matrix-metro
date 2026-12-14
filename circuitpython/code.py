@@ -7,21 +7,43 @@ from train_board import TrainBoard
 from metro_api import MetroApi, MetroApiOnFireException
 from adafruit_display_text import LabelBase
 
-STATION_CODE = config['metro_station_code']
+STATIONS = config['stations']
 REFRESH_INTERVAL = config['refresh_interval']
+SWITCH_INTERVAL = config['switch_interval']
 
-def refresh_trains(train_group: str) -> [dict]:
+def fetch_all_stations():
     try:
-        return MetroApi.fetch_train_predictions(STATION_CODE, train_group)
+        return MetroApi.fetch_multi_station_predictions(STATIONS)
     except MetroApiOnFireException:
         print('WMATA Api is currently on fire. Trying again later ...')
         return None
 
-train_group = config['train_group_1']
+active_station = 0
+station_predictions = [None] * len(STATIONS)
+has_fetched = False
 
-train_board = TrainBoard(lambda: refresh_trains(train_group))
+train_board = TrainBoard(lambda: station_predictions[active_station])
+
+last_fetch = -REFRESH_INTERVAL
+last_switch = time.monotonic()
 
 while True:
-    train_board.refresh()
-    time.sleep(REFRESH_INTERVAL)
-    train_group = config['train_group_1'] if train_group == config['train_group_2'] else config['train_group_2']
+    now = time.monotonic()
+
+    if now - last_fetch >= REFRESH_INTERVAL:
+        fetched = fetch_all_stations()
+        if fetched is not None:
+            station_predictions = fetched
+            if not has_fetched:
+                has_fetched = True
+                last_switch = time.monotonic()
+        last_fetch = time.monotonic()
+        train_board.render(station_predictions[active_station], STATIONS[active_station]['heading'])
+
+    now = time.monotonic()
+    if has_fetched and (now - last_switch >= SWITCH_INTERVAL):
+        active_station = (active_station + 1) % len(STATIONS)
+        last_switch = now
+        train_board.render(station_predictions[active_station], STATIONS[active_station]['heading'])
+
+    time.sleep(0.25)

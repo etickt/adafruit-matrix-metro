@@ -1,12 +1,16 @@
-# Adafruit MatrixPortal M4 (ADABOX 016) — WMATA Navy Yard Northbound Sign
+# Adafruit MatrixPortal M4 (ADABOX 016) — WMATA Navy Yard & Capitol South Sign
 
 A standalone project for the **Adafruit Matrix Portal Starter Kit (ADABOX 016 Essentials)** driving a **64×32 HUB75 RGB LED Matrix**.
 
-Queries the live WMATA StationPrediction API for **Navy Yard–Ballpark (`F05`, Group `1` Northbound)** every 20 seconds and renders the 4-row station board:
-* **Top Header (Red):** `LN   DEST      MIN`
-* **Next 3 Northbound Trains:**
-  * 2px vertical line color bar (**Green** for Green Line)
-  * `DEST` (`Greenblt` / `MtVernSq`) in **Amber**
+Queries the live WMATA StationPrediction API for both stations in a single request (`F05,D05`) every 20 seconds and alternates the 4-row station board every **15 seconds** between:
+* **Navy Yard–Ballpark (`F05`, Group `1` Northbound)** — Green Line (`Greenblt` / `MtVernSq`)
+* **Capitol South (`D05`, Group `2` Westbound)** — Blue, Orange, and Silver Lines (`Frnconia` / `Vienna` / `Ashburn`)
+
+Each screen renders:
+* **Top Header (Red):** `NAVY YARD   MIN` or `CAP SOUTH   MIN`
+* **Next 3 Trains:**
+  * 2px vertical line color bar (**Green**, **Blue**, **Orange**, or **Silver**)
+  * `DEST` in **Amber**
   * `MIN` right-aligned in **Amber** (or blinking **Red** for `ARR` / `BRD`)
 
 ## Configuration (`secrets.h` / `secrets.py`)

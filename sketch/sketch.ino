@@ -6,16 +6,31 @@
 #include "secrets.h"
 
 // ============================================================================
-// Wi-Fi & WMATA API Configuration (Navy Yard-Ballpark Station = F05)
+// Wi-Fi & WMATA API Configuration
 // ============================================================================
 // WIFI_SSID, WIFI_PASSWORD, and WMATA_API_KEY are defined in secrets.h
+// Query both stations in a single WMATA API call:
+//   - F05 = Navy Yard-Ballpark (Group "1" = Northbound: Greenbelt / Mt Vernon Sq)
+//   - D05 = Capitol South      (Group "2" = Westbound: Vienna / Franconia / Ashburn)
 const char* WMATA_HOST    = "api.wmata.com";
-const char* WMATA_PATH    = "/StationPrediction.svc/json/GetPrediction/F05";
-// Group "1" at F05 (Navy Yard-Ballpark) is Northbound toward Greenbelt / Mt Vernon Sq
-const char* TARGET_GROUP  = "1";
+const char* WMATA_PATH    = "/StationPrediction.svc/json/GetPrediction/F05,D05";
 
-const unsigned long FETCH_INTERVAL_MS = 20000; // Refresh predictions every 20s
-const unsigned long BLINK_INTERVAL_MS = 600;   // Blink ARR / BRD indicator
+struct StationConfig {
+    const char* code;
+    const char* group;
+    const char* header;     // Shown on Row 0 (max 9 chars with compact space -> X=0..48)
+    const char* debugName;
+};
+
+static const int NUM_STATIONS = 2;
+static const StationConfig STATIONS[NUM_STATIONS] = {
+    { "F05", "1", "NAVY YARD", "Navy Yard (F05) Northbound" },
+    { "D05", "2", "CAP SOUTH", "Capitol South (D05) Westbound" }
+};
+
+const unsigned long FETCH_INTERVAL_MS  = 20000; // Refresh predictions every 20s
+const unsigned long SWITCH_INTERVAL_MS = 15000; // Alternate stations every 15s
+const unsigned long BLINK_INTERVAL_MS  = 600;   // Blink ARR / BRD indicator
 
 // ============================================================================
 // Adafruit MatrixPortal M4 Hardware Pin Definitions (ADABOX 016)
@@ -64,6 +79,7 @@ static const int16_t ROW_Y[4] = { 0, 8, 16, 24 };
 
 uint16_t colorRed;
 uint16_t colorAmber;
+uint16_t colorOrange;
 uint16_t colorGreen;
 uint16_t colorYellow;
 uint16_t colorBlue;
@@ -76,10 +92,12 @@ struct TrainPrediction {
     String min;
 };
 
-TrainPrediction northTrains[3];
+TrainPrediction stationTrains[NUM_STATIONS][3];
+int activeStation = 0;
 bool hasFetchedOnce = false;
 bool blinkState = true;
 unsigned long lastFetchTime = 0;
+unsigned long lastSwitchTime = 0;
 unsigned long lastBlinkTime = 0;
 
 // Draw a single compact 3x6 character (used for 3-letter labels: MIN, ARR, BRD, DLY)
@@ -146,11 +164,32 @@ void drawDestText(int16_t x, int16_t y, const String& text, uint16_t color) {
     }
 }
 
+// Draw station title on Row 0 with a compact 3px word space so both
+// "NAVY YARD" and "CAP SOUTH" span X = 0..48 (3px clear gap before MIN at X = 52)
+void drawHeaderText(int16_t x, int16_t y, const char* text, uint16_t color) {
+    int16_t curX = x;
+    for (int i = 0; text[i] != '\0'; i++) {
+        char c = text[i];
+        if (c == ' ') {
+            curX += 2; // +1px trailing char gap = 3px total space between words
+            continue;
+        }
+        if (curX + 5 > COL_MIN_X - 3) break;
+        matrix.drawChar(curX, y, c, color, 0, 1);
+        curX += 6;
+    }
+}
+
 // Format destination string (supports up to 8 chars thanks to starting at X=5!)
 String formatDest(const String& raw) {
     if (raw.equalsIgnoreCase("Greenbelt")) return "Greenblt";
     if (raw.startsWith("Mt Vernon")) return "MtVernSq";
-    if (raw.startsWith("No")) return "NoPsngr";
+    if (raw.startsWith("Franconia") || raw.startsWith("Frnconia")) return "Frnconia";
+    if (raw.startsWith("Wiehle")) return "Wiehle";
+    if (raw.startsWith("East Falls") || raw.startsWith("E Falls")) return "EFallsCh";
+    if (raw.startsWith("West Falls") || raw.startsWith("W Falls")) return "WFallsCh";
+    if (raw.startsWith("National") || raw.startsWith("Reagan")) return "NatlArpt";
+    if (raw.startsWith("No") || raw.equalsIgnoreCase("ssenger")) return "NoPsngr";
     if (raw.length() > 8) return raw.substring(0, 8);
     return raw;
 }
@@ -160,12 +199,12 @@ uint16_t getLineColor(const String& ln) {
     if (ln == "YL") return colorYellow;
     if (ln == "RD") return colorRed;
     if (ln == "BL") return colorBlue;
-    if (ln == "OR") return colorAmber;
+    if (ln == "OR") return colorOrange;
     if (ln == "SV") return colorSilver;
-    return colorGreen;
+    return colorSilver;
 }
 
-// Render the entire 64x32 WMATA board buffer and swap to display
+// Render the entire 64x32 WMATA board buffer for activeStation and swap to display
 void renderBoard() {
     matrix.fillScreen(0);
     matrix.setFont(NULL); // Classic 5x7 dot-matrix font
@@ -173,33 +212,30 @@ void renderBoard() {
     matrix.setTextSize(1);
 
     // ------------------------------------------------------------------------
-    // Row 0: WMATA Red Header ("LN   DEST     MIN")
+    // Row 0: WMATA Red Station Header ("NAVY YARD  MIN" or "CAP SOUTH  MIN")
     // ------------------------------------------------------------------------
-    matrix.setTextColor(colorRed);
-    matrix.setCursor(HDR_LN_X,   ROW_Y[0]);
-    matrix.print("LN");
-    matrix.setCursor(HDR_DEST_X, ROW_Y[0]);
-    matrix.print("DEST");
+    drawHeaderText(HDR_LN_X, ROW_Y[0], STATIONS[activeStation].header, colorRed);
     drawMinColumn(COL_MIN_X, ROW_Y[0], "MIN", colorRed);
 
     // ------------------------------------------------------------------------
-    // Rows 1..3: Next 3 Northbound Trains
+    // Rows 1..3: Next 3 Trains for the Active Station
     // ------------------------------------------------------------------------
+    TrainPrediction* trains = stationTrains[activeStation];
     for (int i = 0; i < 3; i++) {
         int16_t y = ROW_Y[i + 1];
 
-        if (northTrains[i].valid) {
-            String ln = northTrains[i].line.substring(0, 2);
+        if (trains[i].valid) {
+            String ln = trains[i].line.substring(0, 2);
             ln.toUpperCase();
 
-            // 2-pixel-wide vertical color bar at X = 0..1 (Green for Green Line)
+            // 2-pixel-wide vertical color bar at X = 0..1
             matrix.fillRect(BAR_X, y, BAR_WIDTH, BAR_HEIGHT, getLineColor(ln));
 
-            // Destination in Amber starting at X = 5 (3px gap after green bar)
-            drawDestText(TRAIN_DEST_X, y, formatDest(northTrains[i].dest), colorAmber);
+            // Destination in Amber starting at X = 5 (3px gap after line color bar)
+            drawDestText(TRAIN_DEST_X, y, formatDest(trains[i].dest), colorAmber);
 
             // Minutes: full-size 5x7 font for 1-2 digit numbers, compact font for ARR/BRD
-            String m = northTrains[i].min;
+            String m = trains[i].min;
             m.toUpperCase();
             bool isArrOrBrd = (m == "ARR" || m == "BRD");
 
@@ -249,6 +285,7 @@ bool fetchWmataPredictions() {
     // Use HTTP on port 80 to avoid the outdated 2020 root CA cert store
     // baked into the MatrixPortal M4's onboard ESP32 NINA co-processor firmware.
     WiFiClient client;
+    client.setTimeout(5000);
     if (!client.connect(WMATA_HOST, 80)) {
         Serial.println("WMATA HTTP connection failed");
         return false;
@@ -271,17 +308,79 @@ bool fetchWmataPredictions() {
         delay(10);
     }
 
-    // Skip HTTP response headers
-    char endOfHeaders[] = "\r\n\r\n";
-    if (!client.find(endOfHeaders)) {
-        Serial.println("Invalid HTTP response headers");
+    // Verify HTTP 200 status line
+    String statusLine = client.readStringUntil('\n');
+    statusLine.trim();
+    if (!statusLine.startsWith("HTTP/") || statusLine.indexOf("200") < 0) {
+        Serial.print("Unexpected HTTP status: ");
+        Serial.println(statusLine);
         client.stop();
         return false;
     }
 
+    // Read response headers and detect chunked transfer encoding
+    bool isChunked = false;
+    while (client.connected() || client.available()) {
+        String headerLine = client.readStringUntil('\n');
+        headerLine.trim();
+        if (headerLine.length() == 0) {
+            break; // End of headers
+        }
+        String lowerHeader = headerLine;
+        lowerHeader.toLowerCase();
+        if (lowerHeader.startsWith("transfer-encoding:") && lowerHeader.indexOf("chunked") >= 0) {
+            isChunked = true;
+        }
+    }
+
+    // Filter JSON to only keep the fields we render (reduces RAM usage across multi-station payloads)
+    JsonDocument filter;
+    filter["Trains"][0]["LocationCode"] = true;
+    filter["Trains"][0]["Group"]        = true;
+    filter["Trains"][0]["Line"]         = true;
+    filter["Trains"][0]["Destination"]  = true;
+    filter["Trains"][0]["Min"]          = true;
+
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, client);
-    client.stop();
+    DeserializationError err;
+    if (isChunked) {
+        String body;
+        body.reserve(4096);
+        char buf[256];
+        while (client.connected() || client.available()) {
+            String sizeLine = client.readStringUntil('\n');
+            sizeLine.trim();
+            if (sizeLine.length() == 0) continue;
+            long chunkSize = strtol(sizeLine.c_str(), NULL, 16);
+            if (chunkSize <= 0) break;
+            long remaining = chunkSize;
+            unsigned long chunkWaitStart = millis();
+            while (remaining > 0 && (millis() - chunkWaitStart < 5000)) {
+                int avail = client.available();
+                if (avail > 0) {
+                    int toRead = (remaining < (long)(sizeof(buf) - 1)) ? (int)remaining : (int)(sizeof(buf) - 1);
+                    if (avail < toRead) toRead = avail;
+                    int got = client.read((uint8_t*)buf, toRead);
+                    if (got > 0) {
+                        buf[got] = '\0';
+                        body += buf;
+                        remaining -= got;
+                        chunkWaitStart = millis();
+                    }
+                } else if (!client.connected()) {
+                    break;
+                } else {
+                    delay(1);
+                }
+            }
+            client.readStringUntil('\n'); // Consume trailing CRLF after chunk data
+        }
+        client.stop();
+        err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    } else {
+        err = deserializeJson(doc, client, DeserializationOption::Filter(filter));
+        client.stop();
+    }
 
     if (err) {
         Serial.print("JSON parse error: ");
@@ -289,36 +388,60 @@ bool fetchWmataPredictions() {
         return false;
     }
 
-    for (int i = 0; i < 3; i++) {
-        northTrains[i].valid = false;
-    }
-
-    int count = 0;
-    JsonArray trains = doc["Trains"].as<JsonArray>();
-    for (JsonObject t : trains) {
-        const char* group = t["Group"] | "";
-        // Track Group "1" at F05 (Navy Yard-Ballpark) is Northbound
-        if (strcmp(group, TARGET_GROUP) == 0) {
-            northTrains[count].valid = true;
-            northTrains[count].line  = t["Line"] | "GR";
-            northTrains[count].dest  = t["Destination"] | "Greenbelt";
-            northTrains[count].min   = t["Min"]  | "";
-            count++;
-            if (count >= 3) break;
+    int counts[NUM_STATIONS] = { 0, 0 };
+    for (int s = 0; s < NUM_STATIONS; s++) {
+        for (int i = 0; i < 3; i++) {
+            stationTrains[s][i].valid = false;
         }
     }
 
-    Serial.print("Fetched Northbound trains at Navy Yard (F05): ");
-    Serial.println(count);
+    JsonArray trains = doc["Trains"].as<JsonArray>();
+    for (JsonObject t : trains) {
+        const char* loc   = t["LocationCode"] | "";
+        const char* group = t["Group"]        | "";
+
+        for (int s = 0; s < NUM_STATIONS; s++) {
+            if (counts[s] < 3 &&
+                strcmp(loc, STATIONS[s].code) == 0 &&
+                strcmp(group, STATIONS[s].group) == 0) {
+                int idx = counts[s];
+                stationTrains[s][idx].valid = true;
+                stationTrains[s][idx].line  = t["Line"]        | "--";
+                stationTrains[s][idx].dest  = t["Destination"] | "";
+                stationTrains[s][idx].min   = t["Min"]         | "";
+                counts[s]++;
+                break;
+            }
+        }
+    }
+
+    for (int s = 0; s < NUM_STATIONS; s++) {
+        Serial.print("Fetched trains at ");
+        Serial.print(STATIONS[s].debugName);
+        Serial.print(": ");
+        Serial.println(counts[s]);
+    }
     return true;
 }
 
-void connectWiFi() {
-    String wifiLabel = String("WIFI:") + String(WIFI_SSID).substring(0, 5);
-    drawStatusScreen(wifiLabel.c_str(), "CONNECTING", "NAVY YARD");
+bool tryConnectSSID(const char* ssid, const char* password, int maxAttempts) {
+    String wifiLabel = String("WIFI:") + String(ssid).substring(0, 5);
+    drawStatusScreen(wifiLabel.c_str(), "CONNECTING", "NAVY/CAP S");
     Serial.print("Connecting to Wi-Fi SSID: ");
-    Serial.println(WIFI_SSID);
+    Serial.println(ssid);
 
+    int status = WL_IDLE_STATUS;
+    int attempts = 0;
+    while (status != WL_CONNECTED && attempts < maxAttempts) {
+        status = WiFi.begin(ssid, password);
+        if (status == WL_CONNECTED) return true;
+        delay(2000);
+        attempts++;
+    }
+    return (WiFi.status() == WL_CONNECTED);
+}
+
+void connectWiFi() {
     WiFi.setPins(SPIWIFI_SS, SPIWIFI_ACK, ESP32_RESETN, ESP32_GPIO0, &SPIWIFI);
 
     if (WiFi.status() == WL_NO_MODULE) {
@@ -327,30 +450,35 @@ void connectWiFi() {
         return;
     }
 
-    int status = WL_IDLE_STATUS;
-    int attempts = 0;
-    while (status != WL_CONNECTED && attempts < 10) {
-        status = WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-        if (status == WL_CONNECTED) break;
-        delay(2000);
-        attempts++;
-    }
+    const int MAX_ATTEMPTS_PER_SSID = 3;
+    bool connected = tryConnectSSID(WIFI_SSID, WIFI_PASSWORD, MAX_ATTEMPTS_PER_SSID);
 
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.print("Wi-Fi connected! IP: ");
+#ifdef WIFI_FALLBACK_SSID
+    if (!connected && strlen(WIFI_FALLBACK_SSID) > 0) {
+        Serial.print("Primary Wi-Fi failed, trying fallback SSID: ");
+        Serial.println(WIFI_FALLBACK_SSID);
+        WiFi.disconnect();
+        delay(500);
+        connected = tryConnectSSID(WIFI_FALLBACK_SSID, WIFI_PASSWORD, MAX_ATTEMPTS_PER_SSID);
+    }
+#endif
+
+    if (connected) {
+        Serial.print("Wi-Fi connected to ");
+        Serial.print(WiFi.SSID());
+        Serial.print("! IP: ");
         Serial.println(WiFi.localIP());
-        drawStatusScreen("WIFI OK!", "LOADING...", "NAVY YARD");
+        drawStatusScreen("WIFI OK!", "LOADING...", "NAVY/CAP S");
     } else {
-        Serial.println("Wi-Fi connection failed.");
-        String errLabel = String("CHK:") + String(WIFI_SSID).substring(0, 6);
-        drawStatusScreen("WIFI ERROR", errLabel.c_str(), "RETRYING..");
+        Serial.println("Wi-Fi connection failed on all configured networks.");
+        drawStatusScreen("WIFI ERROR", "NO CONNECT", "RETRYING..");
     }
 }
 
 void setup() {
     Serial.begin(115200);
     delay(500);
-    Serial.println("Starting Adafruit MatrixPortal M4 — WMATA Navy Yard Northbound PIDS");
+    Serial.println("Starting Adafruit MatrixPortal M4 — WMATA Navy Yard NB / Capitol South WB PIDS");
 
     ProtomatterStatus status = matrix.begin();
     Serial.print("Protomatter begin() status: ");
@@ -359,6 +487,7 @@ void setup() {
     // Dialed-in LED matrix brightness colors for indoor viewing
     colorRed    = matrix.color565(200, 10, 0);
     colorAmber  = matrix.color565(220, 85, 0);
+    colorOrange = matrix.color565(255, 50, 0);
     colorGreen  = matrix.color565(0, 200, 15);
     colorYellow = matrix.color565(200, 180, 0);
     colorBlue   = matrix.color565(0, 80, 220);
@@ -371,16 +500,27 @@ void setup() {
             hasFetchedOnce = true;
             renderBoard();
         } else {
-            drawStatusScreen("WMATA ERR", "RETRYING..", "NAVY YARD");
+            drawStatusScreen("WMATA ERR", "RETRYING..", "NAVY/CAP S");
         }
     }
 
-    lastFetchTime = millis();
-    lastBlinkTime = millis();
+    unsigned long now = millis();
+    lastFetchTime  = now;
+    lastSwitchTime = now;
+    lastBlinkTime  = now;
 }
 
 void loop() {
     unsigned long now = millis();
+
+    // Alternate displayed station every 15 seconds (Navy Yard NB <-> Capitol South WB)
+    if (hasFetchedOnce && (now - lastSwitchTime >= SWITCH_INTERVAL_MS)) {
+        lastSwitchTime = now;
+        activeStation = (activeStation + 1) % NUM_STATIONS;
+        blinkState = true;
+        lastBlinkTime = now;
+        renderBoard();
+    }
 
     // Blink ARR / BRD indicators every 600ms
     if (hasFetchedOnce && (now - lastBlinkTime >= BLINK_INTERVAL_MS)) {
@@ -388,7 +528,9 @@ void loop() {
         blinkState = !blinkState;
         bool hasBlinkingTrain = false;
         for (int i = 0; i < 3; i++) {
-            if (northTrains[i].valid && (northTrains[i].min == "ARR" || northTrains[i].min == "BRD")) {
+            String m = stationTrains[activeStation][i].min;
+            m.toUpperCase();
+            if (stationTrains[activeStation][i].valid && (m == "ARR" || m == "BRD")) {
                 hasBlinkingTrain = true;
             }
         }
@@ -397,7 +539,7 @@ void loop() {
         }
     }
 
-    // Refresh WMATA predictions every 20 seconds
+    // Refresh WMATA predictions for both stations every 20 seconds
     if (now - lastFetchTime >= FETCH_INTERVAL_MS) {
         lastFetchTime = now;
 
@@ -407,6 +549,9 @@ void loop() {
 
         if (WiFi.status() == WL_CONNECTED) {
             if (fetchWmataPredictions()) {
+                if (!hasFetchedOnce) {
+                    lastSwitchTime = millis();
+                }
                 hasFetchedOnce = true;
                 renderBoard();
             }

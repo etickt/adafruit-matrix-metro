@@ -16,12 +16,13 @@ config = {
 	# Metro Configuration   #
 	#########################
 
-	# Metro Station Code (F05 = Navy Yard-Ballpark)
-	'metro_station_code': 'F05',
-
-	# Metro Train Groups (Group '1' = Northbound toward Greenbelt / Mt Vernon Sq)
-	'train_group_1': '1',
-	'train_group_2': '1',
+	# Stations to alternate between on the display:
+	# - F05 = Navy Yard-Ballpark (Group '1' = Northbound: Greenbelt / Mt Vernon Sq)
+	# - D05 = Capitol South      (Group '2' = Westbound: Vienna / Franconia / Ashburn)
+	'stations': [
+		{'code': 'F05', 'group': '1', 'heading': 'NAVY YRD MIN'},
+		{'code': 'D05', 'group': '2', 'heading': 'CAP STH  MIN'},
+	],
 
 	# API Key for WMATA (loaded from secrets.py)
 	'metro_api_key': secrets['metro_api_key'],
@@ -34,6 +35,7 @@ config = {
 	'metro_api_url': 'https://api.wmata.com/StationPrediction.svc/json/GetPrediction/',
 	'metro_api_retries': 4,
 	'refresh_interval': 20,
+	'switch_interval': 15,
 	
 	# Display Settings
 	'matrix_width': 64,
@@ -49,7 +51,7 @@ config = {
 	'loading_min_text': '---',
 	'loading_line_color': 0xFF00FF,
 
-	'heading_text': 'LN DEST   MIN',
+	'heading_text': 'NAVY YRD MIN',
 	'heading_color': 0xFF0000,
 
 	'train_line_height': 6,

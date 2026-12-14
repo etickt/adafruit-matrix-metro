@@ -36,25 +36,32 @@ class TrainBoard:
 
 		self.display.show(self.parent_group)
 
-	def refresh(self) -> bool:
-		print('Refreshing train information...')
-		train_data = self.get_new_data()
-		
+	def set_heading(self, heading_text: str):
+		self.heading_label.text = heading_text
+
+	def render(self, train_data, heading_text: str = None):
+		if heading_text is not None:
+			self.set_heading(heading_text)
+
 		if train_data is not None:
-			print('Reply received.')
 			for i in range(config['num_trains']):
 				if i < len(train_data):
 					train = train_data[i]
 					self._update_train(i, train['line_color'], train['destination'], train['arrival'])
 				else:
 					self._hide_train(i)
-			
+		else:
+			for i in range(config['num_trains']):
+				self._hide_train(i)
+
+	def refresh(self) -> bool:
+		print('Refreshing train information...')
+		train_data = self.get_new_data()
+		self.render(train_data)
+		if train_data is not None:
 			print('Successfully updated.')
 		else:
 			print('No data received. Clearing display.')
-
-			for i in range(config['num_trains']):
-				self._hide_train(i)
 
 	def _hide_train(self, index: int):
 		self.trains[index].hide()
